@@ -22,18 +22,27 @@ def format_duration(seconds: float) -> str:
 with st.expander("📐 Mathematical Model & Key Equations", expanded=False):
     st.markdown("**1. Spatial Covariance Matrix at Frequency $f$**")
     st.latex(r"\mathbf{R}(f) = \mathbf{R}_{\text{sig}}(f) + \mathbf{R}_{\text{noise}}(f), \quad \mathbf{R}_{\text{sig}}(f) = \sum_{s} P_s(f)\,\mathbf{a}(\theta_s, f)\mathbf{a}(\theta_s, f)^H")
-    st.markdown("where the plane-wave steering vector for back-azimuth $\\theta$ and apparent velocity $c_{\\text{app}}$ is:")
+    st.markdown("In the frequency domain, time delays $\\tau_m = \\mathbf{r}_m \\cdot \\mathbf{s}(\\theta)$ become complex phase shifts in the steering vector:")
     st.latex(r"a_m(\theta, f) = \exp\!\left(-j 2\pi f\,\mathbf{r}_m \cdot \mathbf{s}(\theta)\right), \quad \mathbf{s}(\theta) = -\frac{1}{c_{\text{app}}}\begin{bmatrix}\sin\theta \\ \cos\theta\end{bmatrix}")
 
     st.markdown("**2. Wind Noise Spectrum & Spatial Coherence**")
     st.latex(r"[\mathbf{R}_{\text{noise}}(f)]_{ij} = S_n(f)\,\gamma_{\text{wind}}(f, d_{ij}), \quad \gamma_{\text{wind}}(f, d_{ij}) = \exp\!\left(-\frac{2 f d_{ij}}{U}\right)")
     st.markdown("with $S_n(f) = 1$ (white) or $S_n(f) = (f / 0.20)^{-5/3}$ (Kolmogorov turbulence).")
 
-    st.markdown("**3. Unclamped (Signed) vs. Clamped Off-Diagonal Power**")
-    st.latex(r"\hat{P}_{\text{off}}(\theta, f) = \frac{1}{M(M-1)}\,\text{Re}\!\left(\mathbf{w}^H \left[\hat{\mathbf{R}} - \text{diag}(\hat{\mathbf{R}})\right] \mathbf{w}\right)")
+    st.markdown("**3. Unclamped (Signed) Off-Diagonal Power & Equivalence to MCML**")
+    st.latex(r"\hat{P}_{\text{off}}(\theta, f) = \frac{S_N(\theta, f) - T_N(f)}{M(M-1)} = \frac{\mathbf{w}^H \left[\hat{\mathbf{R}}(f) - \operatorname{diag}(\hat{\mathbf{R}}(f))\right] \mathbf{w}}{M(M-1)}")
+    st.markdown(
+        "where $S_N = \\mathbf{w}^H \\hat{\\mathbf{R}} \\mathbf{w}$ is the steered beam power and "
+        "$T_N = \\operatorname{trace}(\\hat{\\mathbf{R}}) = \\mathbf{w}^H \\operatorname{diag}(\\hat{\\mathbf{R}}) \\mathbf{w}$ "
+        "is the total sensor power (since $|w_m|^2 = 1$). Because $\\hat{\\mathbf{R}}(f)$ is Hermitian ($\\hat{R}_{lk} = \\hat{R}_{kl}^*$), "
+        "the quadratic form is **strictly real**—conjugate sensor pairs cancel their imaginary parts:"
+    )
+    st.latex(r"\hat{P}_{\text{off}}(\theta, f) = \frac{2}{M(M-1)} \sum_{k < l} \operatorname{Re}\!\left(\hat{R}_{kl}(f)\, e^{j 2\pi f (\tau_k - \tau_l)}\right)")
+    st.markdown("*(In the Python code, `np.real(...)` is only applied to strip `1e-17j` floating-point rounding dust.)*")
+
+    st.markdown("**4. Clamped Per-Window Estimator (Pedestal Effect)**")
     st.latex(r"\hat{P}_{\text{clamped}} = \frac{1}{N_{\text{win}}}\sum_{k=1}^{N_{\text{win}}} \max\!\left(0,\;\hat{P}_{\text{off}, k}\right)")
     st.markdown("Keeping negative values makes $\\hat{P}_{\\text{off}}$ asymptotically unbiased ($\\to 0$ under pure white noise). Clamping each window to $\\ge 0$ before averaging creates a permanent positive **pedestal** $\\approx \\sigma_w / \\sqrt{2\\pi}$ that does not vanish as $T \\to \\infty$.")
-
 
 with st.sidebar:
     st.header("1. Random Array Geometry")
