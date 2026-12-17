@@ -17,36 +17,46 @@ with st.sidebar:
     st.header("2. Noise & Observation Time")
     noise_type = st.selectbox(
         "Noise Model",
-        ["Kolmogorov Wind (f^-5/3)", "White Wind (Coherent)", "White (Uncorrelated)"],
+        ["White (Uncorrelated)", "White Wind (Coherent)", "Kolmogorov Wind (f^-5/3)"],
     )
-    wind_speed_ms = st.slider("Wind Speed U (m/s)", 2, 25, 10, 1)
-    snr_db = st.slider("Total Input SNR at 0.20 Hz (dB)", -22, 0, -12, 1)
+    if noise_type != "White (Uncorrelated)":
+        wind_speed_ms = st.slider("Wind Speed U (m/s)", 2, 25, 10, 1)
+    else:
+        wind_speed_ms = 10.0
 
     log_t = st.slider("Observation Time log10(T [s])", 3.0, 5.0, 4.0, 0.05)
     obs_time_s = 10.0 ** log_t
     st.caption(f"T = {obs_time_s:,.0f} s ({obs_time_s / 3600:.2f} h) | K = {int(round(obs_time_s / 100))} windows")
 
     st.header("3. Directional Sources")
-    n_sources = st.slider("Number of Sources", 0, 3, 2, 1)
+    n_sources = st.slider("Number of Sources (0 = Noise Only)", 0, 3, 0, 1)
     sources = []
     default_az = [270, 110, 30]
     default_pw = [1.0, 0.6, 0.4]
-    for i in range(n_sources):
-        c1, c2 = st.columns(2)
-        az = c1.number_input(f"Src {i+1} Az (°)", 0, 359, default_az[i], 5, key=f"az_{i}")
-        pw = c2.number_input(f"Src {i+1} Power", 0.1, 5.0, default_pw[i], 0.1, key=f"pw_{i}")
-        sources.append(SourceSpec(azimuth_deg=float(az), rel_power=float(pw)))
+
+    if n_sources > 0:
+        snr_db = st.slider("Total Input SNR at 0.20 Hz (dB)", -22, 0, -12, 1)
+        for i in range(n_sources):
+            c1, c2 = st.columns(2)
+            az = c1.number_input(f"Src {i+1} Az (°)", 0, 359, default_az[i], 5, key=f"az_{i}")
+            pw = c2.number_input(f"Src {i+1} Power", 0.1, 5.0, default_pw[i], 0.1, key=f"pw_{i}")
+            sources.append(SourceSpec(azimuth_deg=float(az), rel_power=float(pw)))
+    else:
+        snr_db = -12.0
+        st.caption("Noise-only mode: no signal injected.")
 
     default_steer = int(sources[0].azimuth_deg) if sources else 270
     steer_az_deg = st.slider("Steered Beam Azimuth (°)", 0, 359, default_steer, 5)
 
     st.header("4. Real-World Imperfections")
-    non_stationary = st.checkbox("Non-Stationary Source (Drift & Fading)", value=False)
+    non_stationary = False
     drift_deg_per_hr = 0.0
     fading_depth = 0.0
-    if non_stationary:
-        drift_deg_per_hr = st.slider("Azimuth Drift Rate (°/hour)", -30.0, 30.0, 8.0, 1.0)
-        fading_depth = st.slider("Power Fading Depth", 0.0, 0.9, 0.5, 0.1)
+    if n_sources > 0:
+        non_stationary = st.checkbox("Non-Stationary Source (Drift & Fading)", value=False)
+        if non_stationary:
+            drift_deg_per_hr = st.slider("Azimuth Drift Rate (°/hour)", -30.0, 30.0, 8.0, 1.0)
+            fading_depth = st.slider("Power Fading Depth", 0.0, 0.9, 0.5, 0.1)
 
     imperfect_sensors = st.checkbox("Imperfect / Mismatched Detectors", value=False)
     gain_mismatch_pct = 0.0
@@ -156,7 +166,7 @@ fig_spec = make_subplots(
     shared_xaxes=True,
     vertical_spacing=0.10,
     subplot_titles=(
-        "Mean Single-Sensor PSD (Signal Buried)" if sources else "Mean Single-Sensor PSD (Noise Only)",
+        "Mean Single-Sensor PSD (Signal Buried)" if sources else "Mean Single-Sensor PSD (Pure Noise)",
         f"Steered Off-Diagonal Cross-Spectrum (Azimuth = {steer_az_deg}°)",
     ),
 )
@@ -168,14 +178,17 @@ fig_spec.add_trace(
     go.Scatter(x=res["freqs"], y=res["csd_offdiag"], name="Off-Diagonal CSD", line=dict(color="#2ca02c")),
     row=2, col=1,
 )
-fig_spec.add_trace(
-    go.Scatter(x=res["freqs"], y=res["true_steered_sig"], name="Ideal Stationary Signal", line=dict(color="#d62728", dash="dash")),
-    row=2, col=1,
-)
-fig_spec.add_trace(
-    go.Scatter(x=res["freqs"], y=res["true_wind_bias"], name="Wind Coherence Bias", line=dict(color="#ff7f0e", dash="dot")),
-    row=2, col=1,
-)
+if sources:
+    fig_spec.add_trace(
+        go.Scatter(x=res["freqs"], y=res["true_steered_sig"], name="Ideal Stationary Signal", line=dict(color="#d62728", dash="dash")),
+        row=2, col=1,
+    )
+if noise_type != "White (Uncorrelated)":
+    fig_spec.add_trace(
+        go.Scatter(x=res["freqs"], y=res["true_wind_bias"], name="Wind Coherence Bias", line=dict(color="#ff7f0e", dash="dot")),
+        row=2, col=1,
+    )
+fig_spec.add_hline(y=0, line_color="gray", line_width=1, row=2, col=1)
 fig_spec.update_yaxes(
     title_text="PSD",
     type="log" if noise_type.startswith("Kolmogorov") else "linear",
