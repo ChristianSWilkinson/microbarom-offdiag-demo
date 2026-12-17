@@ -8,6 +8,17 @@ from model import SimConfig, SourceSpec, run_simulation
 st.set_page_config(page_title="2D Array Off-Diagonal Recovery", layout="wide")
 st.title("2D Infrasound Array: Off-Diagonal Recovery & Sub-Window Spread")
 
+
+def format_duration(seconds: float) -> str:
+    if seconds < 3600:
+        return f"{seconds / 60:.1f} min"
+    if seconds < 86400:
+        return f"{seconds / 3600:.1f} hours"
+    if seconds < 86400 * 365:
+        return f"{seconds / 86400:.1f} days"
+    return f"{seconds / (86400 * 365):.2f} years"
+
+
 with st.sidebar:
     st.header("1. Random Array Geometry")
     n_sensors = st.slider("Number of Sensors (M)", 3, 16, 8, 1)
@@ -24,9 +35,9 @@ with st.sidebar:
     else:
         wind_speed_ms = 10.0
 
-    log_t = st.slider("Observation Time log10(T [s])", 3.0, 5.0, 4.0, 0.05)
+    log_t = st.slider("Observation Time log10(T [s])", 3.0, 8.0, 4.0, 0.1)
     obs_time_s = 10.0 ** log_t
-    st.caption(f"T = {obs_time_s:,.0f} s ({obs_time_s / 3600:.2f} h) | K = {int(round(obs_time_s / 100))} windows")
+    st.caption(f"T = {obs_time_s:,.0f} s ({format_duration(obs_time_s)}) | K = {int(round(obs_time_s / 100)):,} windows")
 
     st.header("3. Directional Sources")
     n_sources = st.slider("Number of Sources (0 = Noise Only)", 0, 3, 0, 1)
@@ -35,7 +46,7 @@ with st.sidebar:
     default_pw = [1.0, 0.6, 0.4]
 
     if n_sources > 0:
-        snr_db = st.slider("Total Input SNR at 0.20 Hz (dB)", -22, 0, -12, 1)
+        snr_db = st.slider("Total Input SNR at 0.20 Hz (dB)", -25, 0, -12, 1)
         for i in range(n_sources):
             c1, c2 = st.columns(2)
             az = c1.number_input(f"Src {i+1} Az (°)", 0, 359, default_az[i], 5, key=f"az_{i}")
@@ -65,6 +76,12 @@ with st.sidebar:
         gain_mismatch_pct = st.slider("Sensor Gain Mismatch Std (%)", 0, 40, 15, 1)
         phase_mismatch_deg = st.slider("Sensor Phase Mismatch Std (°)", 0, 60, 20, 2)
 
+    st.header("5. Display Options")
+    lock_y = st.checkbox("Lock Cross-Power Y-Axis (Disable Auto-Scaling)", value=False)
+    y_lim = 0.15
+    if lock_y:
+        y_lim = st.slider("Fixed Y-Axis Limit (±)", 0.01, 0.50, 0.15, 0.01)
+
 cfg = SimConfig(
     n_sensors=n_sensors,
     median_dist_m=float(median_dist_m),
@@ -85,10 +102,10 @@ cfg = SimConfig(
 
 res = run_simulation(cfg)
 
-# --- Top Row: Array Map & Azimuthal Beampower ---
-col_left, col_right = st.columns([1, 1.4])
+# --- Row 1: Array Map, Cross-Correlation Matrix & Azimuthal Beampower ---
+col_arr, col_mat, col_az = st.columns([1, 1, 1.3])
 
-with col_left:
+with col_arr:
     fig_arr = go.Figure()
     gains = np.abs(res["sensor_g"])
     phases_deg = np.rad2deg(np.angle(res["sensor_g"]))
@@ -138,13 +155,37 @@ with col_left:
     )
     st.plotly_chart(fig_arr, use_container_width=True)
 
-with col_right:
+with col_mat:
+    labels = [f"S{i+1}" for i in range(n_sensors)]
+    corr = res["corr_matrix"]
+    fig_mat = go.Figure(
+        data=go.Heatmap(
+            z=corr,
+            x=labels,
+            y=labels,
+            colorscale="RdBu",
+            zmin=-1.0,
+            zmax=1.0,
+            text=np.round(corr, 3),
+            texttemplate="%{text}" if n_sensors <= 10 else None,
+            hovertemplate="Pair (%{x}, %{y})<br>Corr: %{z:.4f}<extra></extra>",
+        )
+    )
+    fig_mat.update_layout(
+        title="Sensor Cross-Correlation Matrix (0.20 Hz)",
+        yaxis_autorange="reversed",
+        height=380,
+        margin=dict(l=20, r=20, t=40, b=20),
+    )
+    st.plotly_chart(fig_mat, use_container_width=True)
+
+with col_az:
     fig_az = go.Figure()
     fig_az.add_trace(
         go.Scatter(x=res["az_grid"], y=res["beam_offdiag"], name="Off-Diagonal Beam", line=dict(color="#2ca02c", width=2.5))
     )
     for i, src in enumerate(sources):
-        fig_az.add_vline(x=src.azimuth_deg, line_dash="dash", line_color="#d62728", annotation_text=f"S{i+1} start")
+        fig_az.add_vline(x=src.azimuth_deg, line_dash="dash", line_color="#d62728", annotation_text=f"S{i+1}")
         if non_stationary and res["total_drift_deg"] != 0.0:
             end_az = (src.azimuth_deg + res["total_drift_deg"]) % 360.0
             fig_az.add_vline(x=end_az, line_dash="dot", line_color="#ff7f0e", annotation_text=f"S{i+1} end")
@@ -154,12 +195,13 @@ with col_right:
         title="Azimuthal Off-Diagonal Beampower at 0.20 Hz",
         xaxis_title="Back-Azimuth (deg)",
         yaxis_title="Cross-Power",
+        yaxis_range=[-y_lim, y_lim] if lock_y else None,
         height=380,
         margin=dict(l=20, r=20, t=40, b=20),
     )
     st.plotly_chart(fig_az, use_container_width=True)
 
-# --- Middle Row: Single-Sensor PSD & Steered Off-Diagonal CSD ---
+# --- Row 2: Single-Sensor PSD & Steered Off-Diagonal CSD ---
 fig_spec = make_subplots(
     rows=2,
     cols=1,
@@ -194,12 +236,16 @@ fig_spec.update_yaxes(
     type="log" if noise_type.startswith("Kolmogorov") else "linear",
     row=1, col=1,
 )
-fig_spec.update_yaxes(title_text="Cross-Power", row=2, col=1)
+fig_spec.update_yaxes(
+    title_text="Cross-Power",
+    range=[-y_lim, y_lim] if lock_y else None,
+    row=2, col=1,
+)
 fig_spec.update_xaxes(title_text="Frequency (Hz)", row=2, col=1)
 fig_spec.update_layout(height=500, hovermode="x unified", legend=dict(orientation="h", y=1.08))
 st.plotly_chart(fig_spec, use_container_width=True)
 
-# --- Bottom Row: Sub-Window Spread & Empirical SNR Scaling ---
+# --- Row 3: Sub-Window Spread & Empirical SNR Scaling ---
 st.subheader("Empirical Noise Spread & SNR Scaling (from Sub-Windows at 0.20 Hz)")
 c_sub1, c_sub2 = st.columns(2)
 
@@ -239,4 +285,4 @@ if len(res["sub_times_s"]) >= 2:
         )
         st.plotly_chart(fig_snr, use_container_width=True)
 else:
-    st.info("Increase Observation Time T to at least 800 s to compute sub-window spread scaling.")
+    st.info("Increase Observation Time T to compute sub-window spread scaling.")
