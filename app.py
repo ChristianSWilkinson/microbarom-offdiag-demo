@@ -8,6 +8,23 @@ from model import SimConfig, SourceSpec, run_simulation
 st.set_page_config(page_title="2D Array Off-Diagonal Recovery", layout="wide")
 st.title("2D Infrasound Array: Off-Diagonal Recovery & Sub-Window Spread")
 
+with st.expander("📐 Mathematical Model & Key Equations", expanded=False):
+    st.markdown("**1. Spatial Covariance Matrix at Frequency $f$**")
+    st.latex(r"\mathbf{R}(f) = \mathbf{R}_{\text{sig}}(f) + \mathbf{R}_{\text{noise}}(f), \quad \mathbf{R}_{\text{sig}}(f) = \sum_{s} P_s(f)\,\mathbf{a}(\theta_s, f)\mathbf{a}(\theta_s, f)^H")
+    st.markdown("where the plane-wave steering vector for back-azimuth $\\theta$ and apparent velocity $c_{\\text{app}}$ is:")
+    st.latex(r"a_m(\theta, f) = \exp\!\left(-j 2\pi f\,\mathbf{r}_m \cdot \mathbf{s}(\theta)\right), \quad \mathbf{s}(\theta) = -\frac{1}{c_{\text{app}}}\begin{bmatrix}\sin\theta \\ \cos\theta\end{bmatrix}")
+
+    st.markdown("**2. Wind Noise Spectrum & Spatial Coherence**")
+    st.latex(r"[\mathbf{R}_{\text{noise}}(f)]_{ij} = S_n(f)\,\gamma_{\text{wind}}(f, d_{ij}), \quad \gamma_{\text{wind}}(f, d_{ij}) = \exp\!\left(-\frac{2 f d_{ij}}{U}\right)")
+    st.markdown("with $S_n(f) = 1$ (white) or $S_n(f) = (f / 0.20)^{-5/3}$ (Kolmogorov turbulence).")
+
+    st.markdown("**3. Diagonal-Removed (Off-Diagonal) Beamformer**")
+    st.latex(r"\hat{P}_{\text{off}}(\theta, f) = \frac{1}{M(M-1)}\,\text{Re}\!\left(\mathbf{w}(\theta, f)^H \left[\hat{\mathbf{R}}(f) - \text{diag}(\hat{\mathbf{R}}(f))\right] \mathbf{w}(\theta, f)\right)")
+    st.markdown("Because spatially white noise lives strictly on the diagonal, $\\mathbb{E}[\\hat{P}_{\\text{off}}] = P_{\\text{sig}}$ is asymptotically unbiased, and noise fluctuations shrink as $O(T^{-1/2})$.")
+
+    st.markdown("**4. Sensor Calibration Mismatch (Optional)**")
+    st.latex(r"\hat{\mathbf{R}}_{\text{meas}}(f) = \mathbf{G}\,\hat{\mathbf{R}}(f)\,\mathbf{G}^H, \quad G_{ii} = (1 + \delta g_i)\,e^{j\delta\phi_i}")
+
 
 def format_duration(seconds: float) -> str:
     if seconds < 3600:
