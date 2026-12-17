@@ -99,6 +99,15 @@ with st.sidebar:
     if lock_y:
         y_lim = st.slider("Fixed Y-Axis Limit (±)", 0.01, 0.50, 0.15, 0.01)
 
+    st.divider()
+    st.header("6. Feedback & Issues")
+    st.caption("Found a bug or have a feature idea?")
+    st.link_button(
+        "💬 Give Feedback on GitHub",
+        "https://github.com/christianswilkinson/microbarom-offdiag-demo/issues/new",
+        use_container_width=True,
+    )
+
 cfg = SimConfig(
     n_sensors=n_sensors,
     median_dist_m=float(median_dist_m),
