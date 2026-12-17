@@ -27,7 +27,7 @@ with st.sidebar:
     st.caption(f"T = {obs_time_s:,.0f} s ({obs_time_s / 3600:.2f} h) | K = {int(round(obs_time_s / 100))} windows")
 
     st.header("3. Directional Sources")
-    n_sources = st.slider("Number of Sources", 1, 3, 2, 1)
+    n_sources = st.slider("Number of Sources", 0, 3, 2, 1)
     sources = []
     default_az = [270, 110, 30]
     default_pw = [1.0, 0.6, 0.4]
@@ -37,7 +37,8 @@ with st.sidebar:
         pw = c2.number_input(f"Src {i+1} Power", 0.1, 5.0, default_pw[i], 0.1, key=f"pw_{i}")
         sources.append(SourceSpec(azimuth_deg=float(az), rel_power=float(pw)))
 
-    steer_az_deg = st.slider("Steered Beam Azimuth (°)", 0, 359, int(sources[0].azimuth_deg), 5)
+    default_steer = int(sources[0].azimuth_deg) if sources else 270
+    steer_az_deg = st.slider("Steered Beam Azimuth (°)", 0, 359, default_steer, 5)
 
     st.header("4. Real-World Imperfections")
     non_stationary = st.checkbox("Non-Stationary Source (Drift & Fading)", value=False)
@@ -155,7 +156,7 @@ fig_spec = make_subplots(
     shared_xaxes=True,
     vertical_spacing=0.10,
     subplot_titles=(
-        "Mean Single-Sensor PSD (Signal Buried)",
+        "Mean Single-Sensor PSD (Signal Buried)" if sources else "Mean Single-Sensor PSD (Noise Only)",
         f"Steered Off-Diagonal Cross-Spectrum (Azimuth = {steer_az_deg}°)",
     ),
 )
