@@ -15,21 +15,21 @@ class SimConfig:
     n_sensors: int = 8
     median_dist_m: float = 300.0
     array_seed: int = 7
-    noise_type: str = "Kolmogorov Wind (f^-5/3)"
+    noise_type: str = "White (Uncorrelated)"
     wind_speed_ms: float = 10.0
     snr_db: float = -12.0
-    sources: List[SourceSpec] = field(default_factory=lambda: [SourceSpec(270.0, 1.0)])
+    sources: List[SourceSpec] = field(default_factory=list)
     steer_az_deg: float = 270.0
     obs_time_s: float = 10000.0
     win_len_s: float = 100.0
     # Non-stationary source options
     non_stationary: bool = False
-    drift_deg_per_hr: float = 8.0    # Azimuth drift rate (deg / hour)
-    fading_depth: float = 0.5        # Fractional amplitude modulation (0 to 1)
+    drift_deg_per_hr: float = 8.0
+    fading_depth: float = 0.5
     # Imperfect detector options
     imperfect_sensors: bool = False
-    gain_mismatch_pct: float = 15.0  # Std of per-sensor gain error (%)
-    phase_mismatch_deg: float = 20.0 # Std of per-sensor phase error (deg)
+    gain_mismatch_pct: float = 15.0
+    phase_mismatch_deg: float = 20.0
     # Band & RNG
     f_peak: float = 0.20
     f_sigma: float = 0.015
@@ -74,15 +74,6 @@ def steering_vector(coords: np.ndarray, freq: float, az_deg: float, c_app_ms: fl
     return np.exp(-1j * 2.0 * np.pi * freq * delays)
 
 
-def steering_matrix_time(coords: np.ndarray, freq: float, az_deg_t: np.ndarray, c_app_ms: float = 340.0) -> np.ndarray:
-    """Time-varying steering matrix for K snapshots (shape: M x K)."""
-    az_rad = np.deg2rad(az_deg_t)
-    sx = -np.sin(az_rad) / c_app_ms  # (K,)
-    sy = -np.cos(az_rad) / c_app_ms  # (K,)
-    delays = coords[:, 0:1] * sx[None, :] + coords[:, 1:2] * sy[None, :]  # (M, K)
-    return np.exp(-1j * 2.0 * np.pi * freq * delays)
-
-
 def build_noise_covariance(dists: np.ndarray, freq: float, cfg: SimConfig) -> np.ndarray:
     """Construct the M x M spatial noise covariance matrix R_noise(f)."""
     m = cfg.n_sensors
@@ -99,6 +90,67 @@ def build_noise_covariance(dists: np.ndarray, freq: float, cfg: SimConfig) -> np
     return s_n * gamma + 1e-10 * np.eye(m)
 
 
+def build_signal_covariance(
+    coords: np.ndarray,
+    freq: float,
+    cfg: SimConfig,
+    t_hours: float = 0.0,
+    mod_factor: float = 1.0,
+) -> np.ndarray:
+    """Construct the M x M signal covariance matrix at a given frequency and time."""
+    m = cfg.n_sensors
+    r_sig = np.zeros((m, m), dtype=np.complex128)
+    if not cfg.sources:
+        return r_sig
+
+    s_total_peak = 10.0 ** (cfg.snr_db / 10.0)
+    env = np.exp(-0.5 * ((freq - cfg.f_peak) / cfg.f_sigma) ** 2)
+    total_w = sum(max(s.rel_power, 0.0) for s in cfg.sources)
+    if total_w <= 0 or env <= 1e-8:
+        return r_sig
+
+    for src in cfg.sources:
+        p_src = s_total_peak * (max(src.rel_power, 0.0) / total_w) * env * mod_factor
+        az = src.azimuth_deg + (cfg.drift_deg_per_hr * t_hours if cfg.non_stationary else 0.0)
+        a = steering_vector(coords, freq, az, src.c_app_ms)
+        r_sig += p_src * np.outer(a, a.conj())
+
+    return r_sig
+
+
+def sample_covariance_wishart(r_true: np.ndarray, k_snaps: int, rng: np.random.Generator) -> np.ndarray:
+    """
+    Draw an exact sample covariance matrix R_hat = (1/K) X X^H for X ~ CN(0, R_true)
+    using the Complex Wishart Bartlett decomposition. O(M^3) regardless of K.
+    """
+    m = r_true.shape[0]
+    chol = np.linalg.cholesky(r_true)
+
+    if k_snaps < m:
+        z = (rng.standard_normal((m, k_snaps)) + 1j * rng.standard_normal((m, k_snaps))) / np.sqrt(2.0)
+        x = chol @ z
+        return (x @ x.conj().T) / k_snaps
+
+    a_mat = np.zeros((m, m), dtype=np.complex128)
+    for i in range(m):
+        nu = float(k_snaps - i)
+        if nu > 1e5:
+            val = max(1e-6, nu + np.sqrt(nu) * rng.standard_normal())
+        else:
+            val = rng.gamma(nu, 1.0)
+        a_mat[i, i] = np.sqrt(val)
+        if i > 0:
+            a_mat[i, :i] = (rng.standard_normal(i) + 1j * rng.standard_normal(i)) / np.sqrt(2.0)
+
+    la = chol @ a_mat
+    return (la @ la.conj().T) / k_snaps
+
+
+def apply_sensor_mismatch(r_mat: np.ndarray, sensor_g: np.ndarray) -> np.ndarray:
+    """Apply per-sensor complex calibration mismatch G R G^H."""
+    return (sensor_g[:, None] * r_mat) * sensor_g.conj()[None, :]
+
+
 def offdiag_beam_power(r_mat: np.ndarray, w: np.ndarray) -> float:
     """Diagonal-removed beamformed power: Re(w^H (R - diag(R)) w) / (M * (M - 1))."""
     m = r_mat.shape[0]
@@ -106,59 +158,43 @@ def offdiag_beam_power(r_mat: np.ndarray, w: np.ndarray) -> float:
     return float(np.real(w.conj() @ r_off @ w) / (m * (m - 1)))
 
 
-def synthesize_snapshots(
+def draw_record_covariance(
     coords: np.ndarray,
-    dists: np.ndarray,
+    r_noise: np.ndarray,
     sensor_g: np.ndarray,
     freq: float,
     k_snaps: int,
     cfg: SimConfig,
     rng: np.random.Generator,
-) -> Tuple[np.ndarray, np.ndarray]:
-    """Synthesize M x K complex snapshots x(f) with optional source drift and sensor mismatch."""
-    m = cfg.n_sensors
-    t_hours = (np.arange(k_snaps) * cfg.win_len_s) / 3600.0
+    n_drift_chunks: int = 32,
+) -> np.ndarray:
+    """Draw the sample covariance matrix over K snapshots (single Wishart if stationary, chunked if drifting)."""
+    if not cfg.non_stationary or not cfg.sources:
+        r_sig = build_signal_covariance(coords, freq, cfg)
+        r_hat = sample_covariance_wishart(r_noise + r_sig, k_snaps, rng)
+        return apply_sensor_mismatch(r_hat, sensor_g)
 
-    # 1. Spatially correlated noise snapshots
-    r_noise = build_noise_covariance(dists, freq, cfg)
-    chol_n = np.linalg.cholesky(r_noise)
-    z_n = (rng.standard_normal((m, k_snaps)) + 1j * rng.standard_normal((m, k_snaps))) / np.sqrt(2.0)
-    x_raw = chol_n @ z_n
+    # Non-stationary: average across time-evolving chunks
+    n_chunks = min(k_snaps, n_drift_chunks)
+    k_per_chunk = max(1, k_snaps // n_chunks)
+    r_acc = np.zeros_like(r_noise, dtype=np.complex128)
+    total_hours = (k_snaps * cfg.win_len_s) / 3600.0
 
-    # 2. Signal snapshots (stationary or drifting/fading)
-    s_total_peak = 10.0 ** (cfg.snr_db / 10.0)
-    env = np.exp(-0.5 * ((freq - cfg.f_peak) / cfg.f_sigma) ** 2)
-    total_w = sum(max(s.rel_power, 0.0) for s in cfg.sources)
+    for c in range(n_chunks):
+        frac = (c + 0.5) / n_chunks
+        t_hr = frac * total_hours
+        mod = max(0.05, 1.0 + cfg.fading_depth * np.cos(2.0 * np.pi * frac)) if cfg.fading_depth > 0 else 1.0
+        r_sig = build_signal_covariance(coords, freq, cfg, t_hours=t_hr, mod_factor=mod)
+        r_acc += sample_covariance_wishart(r_noise + r_sig, k_per_chunk, rng)
 
-    if total_w > 0 and env > 1e-6:
-        if cfg.non_stationary and cfg.fading_depth > 0:
-            mod = 1.0 + cfg.fading_depth * np.cos(2.0 * np.pi * np.arange(k_snaps) / max(k_snaps, 1))
-            mod = np.maximum(mod, 0.05)
-        else:
-            mod = np.ones(k_snaps)
-
-        for src in cfg.sources:
-            p_src = s_total_peak * (max(src.rel_power, 0.0) / total_w) * env
-            if cfg.non_stationary and cfg.drift_deg_per_hr != 0.0:
-                az_t = src.azimuth_deg + cfg.drift_deg_per_hr * t_hours
-                a_mat = steering_matrix_time(coords, freq, az_t, src.c_app_ms)
-            else:
-                a_mat = steering_vector(coords, freq, src.azimuth_deg, src.c_app_ms)[:, None]
-
-            u_k = (rng.standard_normal(k_snaps) + 1j * rng.standard_normal(k_snaps)) / np.sqrt(2.0)
-            u_k *= np.sqrt(p_src * mod)
-            x_raw += a_mat * u_k[None, :]
-
-    # 3. Apply per-sensor calibration mismatch
-    x_meas = sensor_g[:, None] * x_raw
-    return x_meas, r_noise
+    r_hat = r_acc / n_chunks
+    return apply_sensor_mismatch(r_hat, sensor_g)
 
 
 def run_simulation(cfg: SimConfig):
     coords, dists = generate_random_array(cfg.n_sensors, cfg.median_dist_m, cfg.array_seed)
     sensor_g = generate_sensor_responses(cfg)
-    k_snaps = max(4, int(round(cfg.obs_time_s / cfg.win_len_s)))
-    m = cfg.n_sensors
+    k_snaps = max(8, int(round(cfg.obs_time_s / cfg.win_len_s)))
 
     freqs = np.linspace(0.05, 0.40, 71)
     rng = np.random.default_rng(cfg.data_seed)
@@ -168,62 +204,73 @@ def run_simulation(cfg: SimConfig):
     true_steered_sig = np.zeros_like(freqs)
     true_wind_bias = np.zeros_like(freqs)
 
-    s_total_peak = 10.0 ** (cfg.snr_db / 10.0)
-    total_w = sum(max(s.rel_power, 0.0) for s in cfg.sources)
-
     # 1. Frequency-domain synthesis
     for idx, f in enumerate(freqs):
-        x, r_noise = synthesize_snapshots(coords, dists, sensor_g, f, k_snaps, cfg, rng)
-        r_hat = (x @ x.conj().T) / k_snaps
+        r_noise = build_noise_covariance(dists, f, cfg)
+        r_hat = draw_record_covariance(coords, r_noise, sensor_g, f, k_snaps, cfg, rng, n_drift_chunks=24)
         w = steering_vector(coords, f, cfg.steer_az_deg)
 
         psd_single[idx] = float(np.real(np.mean(np.diag(r_hat))))
         csd_offdiag[idx] = offdiag_beam_power(r_hat, w)
 
-        # Ideal stationary reference curves
         true_wind_bias[idx] = offdiag_beam_power(r_noise, w)
-        env = np.exp(-0.5 * ((f - cfg.f_peak) / cfg.f_sigma) ** 2)
-        r_sig_ideal = np.zeros((m, m), dtype=np.complex128)
-        if total_w > 0:
-            for src in cfg.sources:
-                p_src = s_total_peak * (max(src.rel_power, 0.0) / total_w) * env
-                a = steering_vector(coords, f, src.azimuth_deg, src.c_app_ms)
-                r_sig_ideal += p_src * np.outer(a, a.conj())
+        r_sig_ideal = build_signal_covariance(coords, f, cfg)
         true_steered_sig[idx] = offdiag_beam_power(r_sig_ideal, w)
 
-    # 2. Detailed snapshot bank at f_peak for Azimuth Scan & Sub-Window Spread
-    x_peak, _ = synthesize_snapshots(coords, dists, sensor_g, cfg.f_peak, k_snaps, cfg, rng)
-    r_hat_peak = (x_peak @ x_peak.conj().T) / k_snaps
+    # 2. Sub-segmented covariance bank at f_peak (used for Azimuth Scan, Corr Matrix, & Sub-Window Spread)
+    r_noise_peak = build_noise_covariance(dists, cfg.f_peak, cfg)
+    n_seg = min(k_snaps, 128)
+    # Ensure n_seg is a power of 2 for clean dyadic sub-window grouping
+    n_seg = 2 ** int(np.floor(np.log2(n_seg)))
+    k_per_seg = max(1, k_snaps // n_seg)
+    total_hours = (n_seg * k_per_seg * cfg.win_len_s) / 3600.0
 
+    w_steer = steering_vector(coords, cfg.f_peak, cfg.steer_az_deg)
+    r_hat_peak = np.zeros_like(r_noise_peak, dtype=np.complex128)
+    p_per_seg = np.zeros(n_seg, dtype=float)
+
+    for s in range(n_seg):
+        frac = (s + 0.5) / n_seg
+        if cfg.non_stationary and cfg.sources:
+            t_hr = frac * total_hours
+            mod = max(0.05, 1.0 + cfg.fading_depth * np.cos(2.0 * np.pi * frac)) if cfg.fading_depth > 0 else 1.0
+            r_sig_s = build_signal_covariance(coords, cfg.f_peak, cfg, t_hours=t_hr, mod_factor=mod)
+        else:
+            r_sig_s = build_signal_covariance(coords, cfg.f_peak, cfg)
+
+        r_seg = sample_covariance_wishart(r_noise_peak + r_sig_s, k_per_seg, rng)
+        r_seg = apply_sensor_mismatch(r_seg, sensor_g)
+        r_hat_peak += r_seg
+        p_per_seg[s] = offdiag_beam_power(r_seg, w_steer)
+
+    r_hat_peak /= n_seg
+
+    # Normalized cross-correlation matrix at f_peak: Re(R_ij) / sqrt(R_ii * R_jj)
+    diag_sqrt = np.sqrt(np.maximum(np.real(np.diag(r_hat_peak)), 1e-12))
+    corr_matrix = np.real(r_hat_peak) / np.outer(diag_sqrt, diag_sqrt)
+
+    # Azimuthal beampower scan at f_peak
     az_grid = np.linspace(0, 360, 181)
     beam_offdiag = np.zeros_like(az_grid)
     for i, az in enumerate(az_grid):
         w_az = steering_vector(coords, cfg.f_peak, az)
         beam_offdiag[i] = offdiag_beam_power(r_hat_peak, w_az)
 
-    # 3. Empirical spread across sub-windows vs sub-window duration T_sub
-    w_steer = steering_vector(coords, cfg.f_peak, cfg.steer_az_deg)
-    wx = w_steer.conj() @ x_peak
-    p_per_snap = (np.abs(wx) ** 2 - np.sum(np.abs(x_peak) ** 2, axis=0)) / (m * (m - 1))
-
-    max_block = max(1, k_snaps // 4)
-    block_sizes = sorted(set(np.unique(np.geomspace(1, max_block, num=12).astype(int))))
-
+    # 3. Empirical spread across dyadic sub-windows (1, 2, 4, ..., n_seg // 4)
     sub_times_s = []
     sub_spread_std = []
     sub_emp_snr = []
-    mean_est = float(np.mean(p_per_snap))
+    mean_est = float(np.mean(p_per_seg))
 
-    for b_size in block_sizes:
-        n_blocks = k_snaps // b_size
-        if n_blocks < 4:
-            continue
-        trimmed = p_per_snap[: n_blocks * b_size].reshape(n_blocks, b_size)
-        block_means = trimmed.mean(axis=1)
+    group_size = 1
+    while n_seg // group_size >= 4:
+        n_blocks = n_seg // group_size
+        block_means = p_per_seg[: n_blocks * group_size].reshape(n_blocks, group_size).mean(axis=1)
         std_emp = float(np.std(block_means, ddof=1))
-        sub_times_s.append(b_size * cfg.win_len_s)
+        sub_times_s.append(group_size * k_per_seg * cfg.win_len_s)
         sub_spread_std.append(std_emp)
         sub_emp_snr.append(abs(mean_est) / std_emp if std_emp > 0 else 0.0)
+        group_size *= 2
 
     return {
         "coords": coords,
@@ -235,6 +282,7 @@ def run_simulation(cfg: SimConfig):
         "true_wind_bias": true_wind_bias,
         "az_grid": az_grid,
         "beam_offdiag": beam_offdiag,
+        "corr_matrix": corr_matrix,
         "sub_times_s": np.array(sub_times_s, dtype=float),
         "sub_spread_std": np.array(sub_spread_std, dtype=float),
         "sub_emp_snr": np.array(sub_emp_snr, dtype=float),
