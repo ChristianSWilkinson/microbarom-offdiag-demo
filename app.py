@@ -8,6 +8,17 @@ from model import SimConfig, SourceSpec, run_simulation
 st.set_page_config(page_title="2D Array Off-Diagonal Recovery", layout="wide")
 st.title("2D Infrasound Array: Off-Diagonal Recovery & Sub-Window Spread")
 
+
+def format_duration(seconds: float) -> str:
+    if seconds < 3600:
+        return f"{seconds / 60:.1f} min"
+    if seconds < 86400:
+        return f"{seconds / 3600:.1f} hours"
+    if seconds < 86400 * 365:
+        return f"{seconds / 86400:.1f} days"
+    return f"{seconds / (86400 * 365):.2f} years"
+
+
 with st.expander("📐 Mathematical Model & Key Equations", expanded=False):
     st.markdown("**1. Spatial Covariance Matrix at Frequency $f$**")
     st.latex(r"\mathbf{R}(f) = \mathbf{R}_{\text{sig}}(f) + \mathbf{R}_{\text{noise}}(f), \quad \mathbf{R}_{\text{sig}}(f) = \sum_{s} P_s(f)\,\mathbf{a}(\theta_s, f)\mathbf{a}(\theta_s, f)^H")
@@ -18,22 +29,10 @@ with st.expander("📐 Mathematical Model & Key Equations", expanded=False):
     st.latex(r"[\mathbf{R}_{\text{noise}}(f)]_{ij} = S_n(f)\,\gamma_{\text{wind}}(f, d_{ij}), \quad \gamma_{\text{wind}}(f, d_{ij}) = \exp\!\left(-\frac{2 f d_{ij}}{U}\right)")
     st.markdown("with $S_n(f) = 1$ (white) or $S_n(f) = (f / 0.20)^{-5/3}$ (Kolmogorov turbulence).")
 
-    st.markdown("**3. Diagonal-Removed (Off-Diagonal) Beamformer**")
-    st.latex(r"\hat{P}_{\text{off}}(\theta, f) = \frac{1}{M(M-1)}\,\text{Re}\!\left(\mathbf{w}(\theta, f)^H \left[\hat{\mathbf{R}}(f) - \text{diag}(\hat{\mathbf{R}}(f))\right] \mathbf{w}(\theta, f)\right)")
-    st.markdown("Because spatially white noise lives strictly on the diagonal, $\\mathbb{E}[\\hat{P}_{\\text{off}}] = P_{\\text{sig}}$ is asymptotically unbiased, and noise fluctuations shrink as $O(T^{-1/2})$.")
-
-    st.markdown("**4. Sensor Calibration Mismatch (Optional)**")
-    st.latex(r"\hat{\mathbf{R}}_{\text{meas}}(f) = \mathbf{G}\,\hat{\mathbf{R}}(f)\,\mathbf{G}^H, \quad G_{ii} = (1 + \delta g_i)\,e^{j\delta\phi_i}")
-
-
-def format_duration(seconds: float) -> str:
-    if seconds < 3600:
-        return f"{seconds / 60:.1f} min"
-    if seconds < 86400:
-        return f"{seconds / 3600:.1f} hours"
-    if seconds < 86400 * 365:
-        return f"{seconds / 86400:.1f} days"
-    return f"{seconds / (86400 * 365):.2f} years"
+    st.markdown("**3. Unclamped (Signed) vs. Clamped Off-Diagonal Power**")
+    st.latex(r"\hat{P}_{\text{off}}(\theta, f) = \frac{1}{M(M-1)}\,\text{Re}\!\left(\mathbf{w}^H \left[\hat{\mathbf{R}} - \text{diag}(\hat{\mathbf{R}})\right] \mathbf{w}\right)")
+    st.latex(r"\hat{P}_{\text{clamped}} = \frac{1}{N_{\text{win}}}\sum_{k=1}^{N_{\text{win}}} \max\!\left(0,\;\hat{P}_{\text{off}, k}\right)")
+    st.markdown("Keeping negative values makes $\\hat{P}_{\\text{off}}$ asymptotically unbiased ($\\to 0$ under pure white noise). Clamping each window to $\\ge 0$ before averaging creates a permanent positive **pedestal** $\\approx \\sigma_w / \\sqrt{2\\pi}$ that does not vanish as $T \\to \\infty$.")
 
 
 with st.sidebar:
@@ -54,7 +53,7 @@ with st.sidebar:
 
     log_t = st.slider("Observation Time log10(T [s])", 3.0, 8.0, 4.0, 0.1)
     obs_time_s = 10.0 ** log_t
-    st.caption(f"T = {obs_time_s:,.0f} s ({format_duration(obs_time_s)}) | K = {int(round(obs_time_s / 100)):,} windows")
+    st.caption(f"T = {obs_time_s:,.0f} s ({format_duration(obs_time_s)}) | K = {int(round(obs_time_s / 100)):,} looks")
 
     st.header("3. Directional Sources")
     n_sources = st.slider("Number of Sources (0 = Noise Only)", 0, 3, 0, 1)
@@ -93,7 +92,12 @@ with st.sidebar:
         gain_mismatch_pct = st.slider("Sensor Gain Mismatch Std (%)", 0, 40, 15, 1)
         phase_mismatch_deg = st.slider("Sensor Phase Mismatch Std (°)", 0, 60, 20, 2)
 
-    st.header("5. Display Options")
+    st.header("5. Clamping & Display")
+    show_clamped = st.checkbox("Show Clamped Estimator (max(0, s²) per window)", value=True)
+    clamp_win_s = 200.0
+    if show_clamped:
+        clamp_win_s = st.slider("Clamping Window Length T_win (s)", 100, 2000, 200, 100)
+
     lock_y = st.checkbox("Lock Cross-Power Y-Axis (Disable Auto-Scaling)", value=False)
     y_lim = 0.15
     if lock_y:
@@ -118,6 +122,7 @@ cfg = SimConfig(
     sources=sources,
     steer_az_deg=float(steer_az_deg),
     obs_time_s=float(obs_time_s),
+    clamp_win_s=float(clamp_win_s),
     non_stationary=non_stationary,
     drift_deg_per_hr=float(drift_deg_per_hr),
     fading_depth=float(fading_depth),
@@ -208,8 +213,12 @@ with col_mat:
 with col_az:
     fig_az = go.Figure()
     fig_az.add_trace(
-        go.Scatter(x=res["az_grid"], y=res["beam_offdiag"], name="Off-Diagonal Beam", line=dict(color="#2ca02c", width=2.5))
+        go.Scatter(x=res["az_grid"], y=res["beam_offdiag"], name="Unclamped (Signed)", line=dict(color="#2ca02c", width=2.5))
     )
+    if show_clamped:
+        fig_az.add_trace(
+            go.Scatter(x=res["az_grid"], y=res["beam_clamped"], name="Clamped (max(0, s²))", line=dict(color="#9467bd", width=2, dash="dash"))
+        )
     for i, src in enumerate(sources):
         fig_az.add_vline(x=src.azimuth_deg, line_dash="dash", line_color="#d62728", annotation_text=f"S{i+1}")
         if non_stationary and res["total_drift_deg"] != 0.0:
@@ -224,6 +233,7 @@ with col_az:
         yaxis_range=[-y_lim, y_lim] if lock_y else None,
         height=380,
         margin=dict(l=20, r=20, t=40, b=20),
+        legend=dict(orientation="h", y=1.12),
     )
     st.plotly_chart(fig_az, use_container_width=True)
 
@@ -243,9 +253,14 @@ fig_spec.add_trace(
     row=1, col=1,
 )
 fig_spec.add_trace(
-    go.Scatter(x=res["freqs"], y=res["csd_offdiag"], name="Off-Diagonal CSD", line=dict(color="#2ca02c")),
+    go.Scatter(x=res["freqs"], y=res["csd_offdiag"], name="Unclamped (Signed) CSD", line=dict(color="#2ca02c")),
     row=2, col=1,
 )
+if show_clamped:
+    fig_spec.add_trace(
+        go.Scatter(x=res["freqs"], y=res["csd_clamped"], name="Clamped (Per-Window max(0, s²))", line=dict(color="#9467bd", dash="dash")),
+        row=2, col=1,
+    )
 if sources:
     fig_spec.add_trace(
         go.Scatter(x=res["freqs"], y=res["true_steered_sig"], name="Ideal Stationary Signal", line=dict(color="#d62728", dash="dash")),
@@ -268,7 +283,7 @@ fig_spec.update_yaxes(
     row=2, col=1,
 )
 fig_spec.update_xaxes(title_text="Frequency (Hz)", row=2, col=1)
-fig_spec.update_layout(height=500, hovermode="x unified", legend=dict(orientation="h", y=1.08))
+fig_spec.update_layout(height=520, hovermode="x unified", legend=dict(orientation="h", y=1.08))
 st.plotly_chart(fig_spec, use_container_width=True)
 
 # --- Row 3: Sub-Window Spread & Empirical SNR Scaling ---
